@@ -1,54 +1,65 @@
 # LLM Router
 
-A carbon- and latency-aware workflow scheduler for multi-step AI tasks. Built in a team of 3 for **HACKDAYS MSRIT** (`Sep 2026`), where it won 1st place among 100+ teams.
+A carbon-, latency-, and privacy-aware router for multi-step AI tasks. Won **1st place among 100+ teams** at **HACKDAYS MSRIT** (`Sep 2026`).
 
-Sending every subtask to one big cloud model is slow, expensive, unnecessary for easy steps, and risky when the input has personal data. LLM Router splits a task into smaller subtasks, keeps raw personal data on your machine, and picks a local or cloud model for each step based on **latency, accuracy, cost, energy, and carbon limits**.
+Most AI apps send every single step of a task to one big cloud model. That's slow for simple steps, expensive over time, uses more energy than needed, and awkward when the prompt contains private data.
 
-It's a hackathon build, not a polished production framework — some parts are mocked by default so you can run it without keys, and the rough edges are listed honestly at the bottom.
+The idea behind LLM Router is straightforward: **break a task into smaller subtasks, keep private data local, and pick the best model for each step** based on speed, accuracy, cost, energy, and carbon.
 
-## How it works
+## Architecture
 
 ```mermaid
 flowchart TD
-    A["POST /api/tasks<br/>(Next.js dashboard or API)"] --> B["Redact PII & split task<br/>(redaction.ts, decomposer.ts)"]
-    B --> C["Check internet & grid intensity<br/>(connectivity.ts, electricity-maps.ts)"]
-    C -->|Offline| D["Local fallback<br/>(heuristic-router.ts)<br/>flags needs_reconciliation"]
-    C -->|Online| E{"PII subtask?"}
-    E -->|Yes| F["Local models only"]
-    E -->|No| G["All configured models"]
-    F --> H["Similarity cache<br/>(cosine ≥ 0.92, tokens ±20%)"]
+    A["User Task"] --> B["Decompose into Subtasks<br/>& Redact Personal Data"]
+    B --> C{"Online?"}
+    C -->|No| D["Local Fallback<br/>(runs offline on Ollama)"]
+    C -->|Yes| E{"Contains Raw PII?"}
+    E -->|Yes| F["Local Models Only"]
+    E -->|No| G["Local + Cloud Pool"]
+    F --> H["Similarity Cache"]
     G --> H
-    H -->|Miss| I["Jev routing hint"]
-    H -->|Hit| J["5-factor scoring<br/>(score.ts)"]
+    H --> I["Score & Filter<br/>(latency, accuracy, cost, energy, carbon)"]
+    D --> J["Execute Subtask"]
     I --> J
-    J --> K["Constraints & relaxation<br/>(accuracy → latency → cost → carbon)"]
-    D --> L["Run chosen model"]
-    K --> L
-    L -->|Local| M["Ollama (phi3, deepseek-coder)"]
-    L -->|Cloud, redacted| N["Gemini / Cloud Gateway"]
-    M --> O["FastAPI sidecar<br/>(/carbon/local: CodeCarbon + grid)"]
-    N --> P["FastAPI sidecar<br/>(/carbon/cloud: EcoLogits)"]
-    O --> Q{"Verify output<br/>(local check or Jev ≥ 0.70)"}
-    P --> Q
-    Q -->|Fail, within budget| R["Escalate to stronger model<br/>(logged in SQLite)"]
-    Q -->|Fail, over budget| S["Fail closed<br/>(status: failed)"]
-    Q -->|Pass| T["Rehydrate placeholders locally"]
-    R --> T
-    T --> U["Save state & synthesize output<br/>(SQLite + output-synthesizer.ts)"]
-    S --> U
-    D -.->|Back online| V["Reconciliation pass<br/>(reconciliation.ts)"]
+    J -->|Local| K["Ollama"]
+    J -->|Cloud, redacted| L["Gemini / Cloud Gateway"]
+    K --> M["Carbon & Energy Tracking<br/>(CodeCarbon + Grid Intensity)"]
+    L --> N["Carbon Tracking<br/>(EcoLogits)"]
+    M --> O{"Check Output"}
+    N --> O
+    O -->|Pass| P["Restore Placeholders & Save"]
+    O -->|Fail, budget left| Q["Escalate to Stronger Model"]
+    O -->|Fail, no budget| R["Stop Safely (Fail Closed)"]
+    Q --> P
+    D -.->|Back online| S["Reconcile Against<br/>Online Decision"]
 ```
 
-A few rules worth noting:
-- **Privacy boundary:** `raw_pii` subtasks are filtered to local models *before* scoring, and the cloud verifier is skipped for them. Redacted cloud subtasks only receive text with typed placeholders (`[EMAIL_1]`, `[PHONE_2]`, `[PARTY_3]`, etc.), which get swapped back locally at the end.
-- **No blind cache hits:** hitting the similarity cache skips the Jev call, never the scoring or constraint check.
-- **Different carbon math for local vs cloud:** local models use `energy_kwh * live_grid_intensity`; cloud models use EcoLogits' GWP-per-1k-token estimate directly without multiplying by your local grid.
-- **Fail closed on budget:** if verification fails and escalating would blow the remaining cost/carbon budget, it logs the blocked escalation and marks the subtask `failed` instead of silently spending more.
-- **Offline resilience:** a connectivity monitor probes every 5 seconds. While offline, everything routes locally and gets flagged with `needs_reconciliation = 1`. When internet returns, `runReconciliationPass()` re-runs the online routing decision and logs what would have changed (plus backfills carbon if grid data was stale).
+## Core Ideas
 
-## Scoring & weights
+### 1. Privacy stays on your machine
+Instead of dumping a full document into a cloud model, the task is split using the document outline and personal details are replaced with placeholders (`[EMAIL_1]`, `[PHONE_2]`, `[PARTY_3]`, etc.).
 
-Every candidate model gets a lower-is-better score (`orchestrator/src/scoring/score.ts`):
+```mermaid
+flowchart LR
+    subgraph Local ["Your Machine"]
+        A["Raw Input"] --> B["Redact PII"]
+        B --> C["Local Models (Ollama)"]
+        B --> D["Placeholder Map"]
+        E["Cloud Response"] --> F["Rehydrate Placeholders"]
+        D --> F
+    end
+    subgraph Cloud ["Cloud"]
+        G["Subtask Metadata & Redacted Text"]
+    end
+    B -.->|"no raw PII"| G
+    G --> E
+```
+
+- Subtasks marked `raw_pii` are restricted to local models *before* scoring ever happens.
+- Redacted text is only sent to cloud models when allowed, and original values are put back locally at the end.
+
+### 2. Multi-factor routing instead of guessing
+Every candidate model gets scored across five signals (lower is better):
 
 ```text
 score = w_latency  * norm(latency_ms)
@@ -59,126 +70,80 @@ score = w_latency  * norm(latency_ms)
       - jev_bonus
 ```
 
-- Normalization uses **fixed bounds** from `config/bounds.json` (not min-max over the current pool), so scores stay comparable across runs.
-- `jev_bonus` is `min(jev_confidence * 0.02, smallest_weight / 3)` so the decision model nudges close calls without overriding the hard limits.
-- Default weights (`config/weights.json`): `accuracy 0.35`, `latency 0.25`, `cost 0.15`, `carbon 0.15`, `energy 0.10`.
-- When `urgency = urgent`: `latency 0.50`, `accuracy 0.25`, `cost 0.10`, `energy 0.075`, `carbon 0.075`.
-- When no model passes every limit, `engine.ts` relaxes constraints in this order: `latency` -> `cost` -> `carbon` -> `accuracy` (last resort, always logs a warning).
+- **Fixed bounds** keep scores comparable across runs instead of drifting with whichever models happen to be in the pool.
+- **Urgency changes the weights** — normal tasks favor accuracy (`0.35`) and latency (`0.25`) while balancing cost/carbon (`0.15` each) and energy (`0.10`); urgent tasks bump latency to `0.50`.
+- **Jev nudges, doesn't override** — the decision model's bonus is capped so it helps on close calls without breaking hard limits.
+- **Explicit relaxation order** — if no model fits every constraint, limits relax in order: `latency → cost → carbon → accuracy` (accuracy last, logged loudly).
 
-Default models in `config/registry.json`:
-- **Local (Ollama):** `phi3:latest`, `deepseek-coder:6.7b`
-- **Cloud:** `gemini-3.6-flash`, `gemini-pro-latest`
+### 3. Different carbon math for local vs cloud
+Local and cloud emissions aren't measured the same way:
+- **Local (Ollama):** measured energy (`kWh`) multiplied by live electricity grid intensity (`gCO₂/kWh`) from Electricity Maps.
+- **Cloud:** EcoLogits GWP estimate per 1k tokens directly, never multiplied by your local grid.
 
-## Running locally
+### 4. Verify, escalate, or fail closed
+After a subtask runs, its output is checked (locally for `raw_pii`, or with Jev otherwise). If it fails:
+- Within budget → escalate to a stronger model and log the event.
+- Over budget → stop and mark it `failed` instead of silently spending more.
 
-There are three parts:
-- `orchestrator/` — TypeScript + Express + SQLite API (`:3001`)
-- `sidecar/` — Python + FastAPI carbon estimator (`:8000`)
-- `dashboard/` — Next.js UI (`:3000`)
+### 5. Offline-first fallback & reconciliation
+A connectivity monitor checks network status every 5 seconds. When internet drops, subtasks route to local models and get flagged. Once connectivity returns, a reconciliation pass re-evaluates what the online router would have picked and logs the difference (plus backfills carbon if grid data was stale).
 
-Mock flags are on by default in `.env.example` (`JEV_MODE=mock`, `ELECTRICITY_MAPS_MODE=mock`, `SIDECAR_MODE=mock`), so you can run the full loop without API keys first.
+### 6. Similarity cache without blind trust
+Repeated or similar subtasks can skip the Jev routing call via the similarity cache (`cosine ≥ 0.92` and token count within `±20%`), but they still pass through constraint and grid checks every time.
 
-### 1. Environment
+## Stack
+
+| Layer | Tech |
+| :--- | :--- |
+| **Orchestrator** | TypeScript, Express, SQLite (`better-sqlite3`), Vitest |
+| **Carbon Sidecar** | Python, FastAPI, CodeCarbon, EcoLogits |
+| **Models** | Ollama (`phi3:latest`, `deepseek-coder:6.7b`), Gemini, Jev |
+| **Dashboard** | Next.js, React, Tailwind CSS, Recharts |
+
+## Quick Start
+
+Copy the env template:
 
 ```bash
 cp .env.example .env
 ```
 
-Leave the `*_MODE=mock` values as-is for a local demo, or switch them to `live` and fill in `GEMINI_API_KEY`, `TYPESAFE_API_KEY`, and `ELECTRICITY_MAPS_API_KEY`.
+It defaults to `mock` flags so you can explore the full flow locally without API keys. Flip `JEV_MODE`, `ELECTRICITY_MAPS_MODE`, or `SIDECAR_MODE` to `live` and add your keys when you want live APIs.
 
-### 2. Orchestrator (`:3001`)
+Run the three services in separate terminals:
 
 ```bash
-cd orchestrator
-npm install
-npm run dev
+# 1. Orchestrator (:3001)
+cd orchestrator && npm install && npm run dev
+
+# 2. Carbon sidecar (:8000)
+cd sidecar && pip install -r requirements.txt && python main.py
+
+# 3. Dashboard (:3000)
+cd dashboard && npm install && npm run dev
 ```
 
-### 3. Carbon sidecar (`:8000`)
+Run tests or the offline evaluation script:
 
 ```bash
-cd sidecar
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-python main.py
-```
-
-### 4. Dashboard (`:3000`)
-
-```bash
-cd dashboard
-npm install
-npm run dev
-```
-
-*(Optional)* If you want real local inference instead of fallbacks, run [Ollama](https://ollama.com/) and pull the configured models:
-
-```bash
-ollama pull phi3:latest
-ollama pull deepseek-coder:6.7b
-```
-
-## Tests & offline eval
-
-```bash
-# Unit tests (Vitest)
 cd orchestrator && npm test
-
-# Offline eval harness (3 synthetic contracts, 20 subtasks, 3 repeats)
 node eval/harness.js
 ```
 
-Latest saved output from `eval/results/summary.json` (offline harness comparing this scheduler against always-strongest and random baselines on 20 synthetic subtasks):
+*(Results saved in `eval/results/summary.json` compare the scheduler against always-strongest and random baselines on 20 subtasks across 3 synthetic contracts.)*
 
-| Policy | Cost (USD) | Carbon (kgCO2eq) | Latency (ms) | Quality |
-| :--- | ---: | ---: | ---: | ---: |
-| Always strongest | `$0.0921` | `0.1032` | `70,000` | `1.00` |
-| Random | `$0.0208` | `0.0320` | `84,867` | `0.94` |
-| This router | `$0.0265` | `0.0423` | `54,300` | `1.00` |
-
-That's **71.3% less cost** and **59% less carbon** than always-strongest while keeping quality at `1.00` — *caveat:* these are from the synthetic offline harness with registry estimates, not live production traffic.
-
-There are also standalone check scripts in `scripts/` (including `canary-pii-test.js`, `test-escalation.js`, `test-cold-start.js`, `test-baseline.js`, and `test-e2e-pipeline.js`).
-
-## Main API endpoints
-
-**Orchestrator (`:3001`)**
-- `GET /api/health` · `GET /api/config` · `GET /api/grid` · `GET /api/baselines`
-- `POST /api/tasks` — run the pipeline on an input
-- `GET /api/tasks` · `GET /api/tasks/latest` · `GET /api/tasks/:id`
-- `POST /api/score` — score candidate models without executing
-- `POST /api/run-model` — execute a single model directly
-- `POST /api/time-shift` — check local grid shift window
-- `GET /api/reconciliation` · `POST /api/reconcile` — inspect or trigger offline reconciliation
-
-**Sidecar (`:8000`)**
-- `GET /health`
-- `POST /carbon/cloud` — EcoLogits estimate (no grid lookup)
-- `POST /carbon/local` — CodeCarbon energy x live grid intensity
-- `GET /grid/intensity` — cached Electricity Maps lookup
-
-## Repo layout
+## Repo Layout
 
 ```text
-config/        # Model registry, weights, bounds, tier floors, zones, token defaults
-orchestrator/  # Express API, pipeline runner, scoring, constraints, privacy, cache, SQLite, tests
-sidecar/       # FastAPI carbon & grid intensity service
+config/        # Model registry, weights, bounds, tier floors, grid zones
+orchestrator/  # API, pipeline runner, scoring, constraints, privacy, cache, reconciliation, tests
+sidecar/       # FastAPI service for CodeCarbon, EcoLogits, and grid intensity
 dashboard/     # Next.js UI (DAG canvas, route inspector, comparison charts)
-eval/          # Synthetic contracts, gold labels, offline eval harness & summary
-scripts/       # Canary PII, escalation, cold-start, baseline, and e2e test scripts
-docs/          # Architecture notes, decisions, task log, demo script
+eval/          # Synthetic contracts, gold labels, and evaluation harness
+scripts/       # Standalone checks (PII canary, escalation, cold-start, e2e)
+docs/          # Architecture notes, decisions, and demo script
 ```
-
-## Honest limits (things we didn't finish or kept simple)
-
-- **PII redaction** (`privacy/redaction.ts`) uses regex patterns (`CANARY`, `SSN`, `EMAIL`, `PHONE`, `DATE`) plus a small hardcoded list of sample company/person names — not a full NER model yet.
-- **Similarity cache** (`cache/similarity-cache.ts`) is in-memory per run and uses a deterministic 128-dim char-frequency + trigram vector in `runner.ts` instead of a real embedding model.
-- **Local verification** (`privacy/local-verifier.ts`) checks recall when expected entities are provided, and falls back to simple keyword heuristics otherwise.
-- **Calibration stage:** the header comment in `runner.ts` mentions Stage 6 EMA calibration, but the per-token update loop isn't wired into `runTaskPipeline` yet.
-- **Mock defaults:** mock mode estimates carbon and energy from order-of-magnitude config values; switch to live mode with real keys for measured values.
-- **Docs vs code:** some notes in `docs/ARCHITECTURE.md` describe the original hackathon design (like Presidio/spaCy and `nomic-embed-text`) — this README reflects what's actually in the code.
 
 ## Team
 
-Built during HACKDAYS MSRIT (`Sep 2026`) by a team of 3: Sanskar Tiwari, Ayush Gupta, and Shreyan Prasad.
+Built during **HACKDAYS MSRIT** (`Sep 2026`) by Sanskar Tiwari, Ayush Gupta, and Shreyan Prasad.
